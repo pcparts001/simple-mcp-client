@@ -6,7 +6,8 @@
         "client_secret": "",
         "redirect_uri": "http://localhost:8080/callback",
         "scope": "openid profile",
-        "send_resource": false,
+        "send_resource": true,
+        "allow_resource_mismatch": false,
         "dcr": false,
         "dcr_options": {
             "client_name": "mcpTester",

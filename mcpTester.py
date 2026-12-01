@@ -9,8 +9,17 @@ OAuth 2.1 + PKCE support (optional):
   Authorization Code Flow (+PKCE) with the IdP and attaches the obtained
   Bearer token to all requests. When disabled, it runs unauthenticated as before.
 
+Protocol compliance (Streamable HTTP transport only; see README):
+  MCP 2025-11-25 / 2025-06-18 lifecycle (initialize, notifications/initialized,
+  protocol version + capability negotiation), Streamable HTTP session
+  management (Mcp-Session-Id, MCP-Protocol-Version, 404 re-initialization,
+  DELETE), SSE responses (notifications before the response, resume via
+  Last-Event-ID), and MCP Authorization (OAuth 2.1 + PKCE S256; RFC 9728
+  protected resource metadata, RFC 8414 AS metadata, RFC 8707 resource
+  parameter, RFC 7591 dynamic client registration).
+
 Usage:
-    python3 mcpTester.py [URL]
+    python3 mcpTester.py [URL] [TOOL_NAME]
 
 Examples:
     python3 mcpTester.py                              # Check http://localhost:9000
@@ -27,6 +36,7 @@ import re
 import json
 import time
 import base64
+import codecs
 import hashlib
 import secrets
 import socket
@@ -176,6 +186,16 @@ def _dump_response_lines(resp, body_text, max_body=1000):
     return lines
 
 
+def _close_quietly(fp):
+    """Close an HTTPError / response body (file-like) ignoring errors. urllib's
+    HTTPError wraps a temporary file that must be closed to avoid ResourceWarning
+    leaks when the body was only partially read."""
+    try:
+        fp.close()
+    except Exception:
+        pass
+
+
 def _print_detail(tag, lines):
     """Print each line prefixed with a category tag (e.g. "[discover]")."""
     for line in lines:
@@ -197,13 +217,11 @@ _MAX_BODY_BYTES = 65536  # cap when reading response bodies
 # on every request; many MCP gateways reject a single-type Accept with 406/400.
 _MCP_ACCEPT = "application/json, text/event-stream"
 
-# Protocol version requested in `initialize`. The MCP spec says the client MUST
-# send a version it supports and SHOULD send the latest one; the server answers
-# with the version it negotiated, and that answer is what gets advertised in the
-# `MCP-Protocol-Version` header on every later request.
-# (2025-06-18 is the Streamable HTTP revision this tester targets: keep it as
-# the default so older servers that only know 2024-11-05 still negotiate down.)
-MCP_LATEST_PROTOCOL_VERSION = "2025-06-18"
+# Protocol versions this client implements, newest first. The newest is sent in
+# `initialize`; a server answering with any other value is treated as an
+# unsupported version (lifecycle: the client SHOULD disconnect).
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -254,83 +272,192 @@ def _is_timeout(exc):
     return isinstance(reason, (socket.timeout, TimeoutError))
 
 
-def _read_jsonrpc_body(resp, content_type, limit=_MAX_BODY_BYTES):
-    """Read a JSON-RPC response body that may arrive over a Streamable HTTP
-    connection the server keeps open after delivering the response.
+_LINE_END_RE = re.compile(r"\r\n|\r|\n")
 
-    Some MCP gateways answer with a held-open stream (chunked / SSE) that
-    never sends EOF, so a plain ``resp.read()`` blocks until the socket
-    timeout. To avoid that:
 
-      * ``text/event-stream`` — read incrementally and stop as soon as a
-        complete SSE event that carries a ``data:`` line (a blank line,
-        ``\\n\\n`` / ``\\r\\n\\r\\n`` after ``data:``) is seen, so an idling
-        stream does not stall us. Skipping past leading heartbeats/comments
-        (``: ping``) avoids a premature stop on the first blank line. The
-        JSON-RPC message lives in that data event.
-      * anything else (``application/json`` …) — capped read to ``limit``.
+class _SseParser:
+    """Incremental Server-Sent Events parser (WHATWG HTML LS §9.2.6 subset).
 
-    Returns the decoded body text (possibly partial if the stream was
-    truncated). Callers parse/unwrap from here.
+    ``feed()`` accepts arbitrary text chunks (a CRLF pair may be split across
+    chunks) and returns the events dispatched by that chunk, in order. Each
+    event is ``{"data": str, "event": str, "id": str|None}``. Parser state:
+
+      last_event_id  value of the most recent ``id:`` field (the SSE "last event
+                     ID string"), sent as ``Last-Event-ID`` when resuming a stream
+      retry_ms       most recent ``retry:`` field in milliseconds, None if absent
+                     (applied immediately, as the SSE spec requires)
+
+    An event is dispatched only at a blank line; an unfinished trailing block is
+    kept for the next ``feed()``. Comment lines (``: ping``) are ignored, and a
+    block without ``data:`` still updates ``last_event_id`` / ``retry_ms``
+    (this is how the 2025-11-25 "priming" event and ``retry`` hints arrive).
     """
-    ct = (content_type or "").lower()
-    if "text/event-stream" in ct:
-        buf = bytearray()
-        while len(buf) < limit:
-            chunk = resp.read(min(4096, limit - len(buf)))
-            if not chunk:
-                break  # EOF — stream closed cleanly
-            buf += chunk
-            # Stop once we have a COMPLETE data-bearing event: a blank-line
-            # boundary AND a `data:` line. Comment/heartbeat-only events
-            # (which also end in a blank line but carry no `data:`) are skipped
-            # over by continuing to read.
-            if b"data:" in buf and (b"\r\n\r\n" in buf or b"\n\n" in buf):
+
+    def __init__(self):
+        self._buf = ""
+        self._data = []
+        self._event = ""
+        self._id = None  # persists across events (SSE: the buffer is not reset)
+        self.last_event_id = None
+        self.retry_ms = None
+
+    def feed(self, chunk):
+        self._buf += chunk
+        events = []
+        # Process complete lines only; an unterminated trailing line stays in
+        # the buffer. A lone trailing "\r" is kept too: it may be the first
+        # half of a "\r\n" pair.
+        pos = 0
+        while True:
+            m = _LINE_END_RE.search(self._buf, pos)
+            if not m:
                 break
-        return bytes(buf[:limit]).decode("utf-8", errors="replace")
-    return resp.read(limit + 1)[:limit].decode("utf-8", errors="replace")
+            if m.group() == "\r" and m.end() == len(self._buf):
+                break
+            events.extend(self._line(self._buf[pos:m.start()]))
+            pos = m.end()
+        self._buf = self._buf[pos:]
+        return events
+
+    def _line(self, line):
+        if line == "":
+            return self._dispatch()
+        if line.startswith(":"):
+            return []  # comment / heartbeat
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "data":
+            self._data.append(value)
+        elif field == "event":
+            self._event = value
+        elif field == "id":
+            if "\x00" not in value:
+                self._id = value
+        elif field == "retry":
+            if value.isascii() and value.isdigit():
+                self.retry_ms = int(value)
+        return []
+
+    def _dispatch(self):
+        if self._id is not None:
+            self.last_event_id = self._id
+        event = None
+        if self._data:
+            event = {"data": "\n".join(self._data), "event": self._event, "id": self._id}
+        self._data, self._event = [], ""
+        return [event] if event else []
 
 
-def _parse_sse_payload(body):
-    """Extract the data payload of the first SSE event from ``body``.
-
-    MCP Streamable HTTP delivers JSON-RPC responses wrapped in Server-Sent
-    Events::
-
-        event: message
-        data: {"jsonrpc":"2.0","id":1,...}
-
-    Per the SSE spec, consecutive ``data:`` lines within ONE event are joined
-    with ``\\n``; a blank line ends the event. ``event:``/``id:``/``retry:``
-    lines and ``:`` comments are ignored. Returns the joined data payload of
-    the first event that carries data, or ``""`` when none is found (so the
-    caller's json.loads fails with a clear message instead of parsing noise).
+def _match_jsonrpc_response(message, expected_id):
+    """Return the JSON-RPC response object whose ``id`` equals ``expected_id``
+    (JSON-RPC 2.0: the response id MUST be the request id), or None. Accepts
+    a single message or a batch array; notifications / server requests /
+    unrelated responses are skipped.
     """
-    data_lines = []
-    for line in body.splitlines():
-        line = line.rstrip("\r")
-        if line.startswith("data:"):
-            payload = line[5:]
-            if payload.startswith(" "):  # strip exactly one leading space
-                payload = payload[1:]
-            data_lines.append(payload)
-        elif line == "" and data_lines:
-            break  # event boundary after we have data -> first event done
-    return "\n".join(data_lines)
+    for m in (message if isinstance(message, list) else [message]):
+        if (isinstance(m, dict) and "id" in m and m["id"] == expected_id
+                and ("result" in m or "error" in m)):
+            return m
+    return None
 
 
-def _parse_resource_metadata_param(www_authenticate):
-    """Extract the ``resource_metadata`` URL from a WWW-Authenticate header.
+def _find_jsonrpc_response(events, expected_id):
+    """First JSON-RPC response for ``expected_id`` among parsed SSE events.
 
-    Accepts both quoted (resource_metadata="https://...") and bare
-    (resource_metadata=https://...) forms, tolerating surrounding spaces.
-    Returns the URL string or None if absent.
+    Streamable HTTP lets the server send requests and notifications before the
+    response on the same stream; those carry other ids (or none) and are
+    skipped here instead of being mistaken for the response.
+    """
+    for ev in events:
+        try:
+            message = json.loads(ev["data"])
+        except json.JSONDecodeError:
+            continue  # non-JSON data (keepalives etc.)
+        found = _match_jsonrpc_response(message, expected_id)
+        if found is not None:
+            return found
+    return None
+
+
+def _read_sse_response(resp, parser, expected_id, limit=_MAX_BODY_BYTES):
+    """Read SSE events from an open (possibly held-open) response until the
+    JSON-RPC response for ``expected_id`` arrives, the stream ends (EOF), the
+    read times out, or ``limit`` bytes were consumed. Returns the response
+    dict or None. ``parser`` keeps the Last-Event-ID / retry state for resume.
+
+    ``read1`` returns as soon as any bytes are available (at most one raw
+    read), so an idling stream never blocks on a fixed-size buffer fill.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    total = 0
+    while total < limit:
+        try:
+            chunk = resp.read1(4096)
+        except (socket.timeout, TimeoutError):
+            return None
+        if not chunk:
+            return None  # EOF: the server closed the stream
+        total += len(chunk)
+        found = _find_jsonrpc_response(parser.feed(decoder.decode(chunk)), expected_id)
+        if found is not None:
+            return found
+    return None
+
+
+def _parse_www_auth_param(www_authenticate, name):
+    """Extract parameter ``name`` from a WWW-Authenticate header (RFC 9728 §5.1
+    ``resource_metadata``, RFC 6750 §3 ``scope``, ...).
+
+    Accepts both quoted (name="value") and bare (name=value) forms, tolerating
+    surrounding spaces. Returns the value or None if the parameter is absent.
     """
     m = re.search(
-        r'resource_metadata\s*=\s*("(?P<q>[^"]+)"|(?P<b>[^\s,]+))',
+        rf'{re.escape(name)}\s*=\s*("(?P<q>[^"]+)"|(?P<b>[^\s,]+))',
         www_authenticate or "",
     )
     return (m.group("q") or m.group("b")) if m else None
+
+
+# OAuth 2.1 §1.5: redirect URIs must be localhost or HTTPS; authorization server
+# endpoints must be HTTPS. Plain http is tolerated on the loopback only (local
+# test IdPs), with a warning.
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _require_https(url, what):
+    """Enforce OAuth 2.1 §1.5 communication security on ``url``: HTTPS, or
+    plain http on a loopback host (warned). Raises ValueError otherwise."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme == "https":
+        return
+    if scheme == "http" and host in _LOOPBACK_HOSTS:
+        print(yellow(f"   [warn] {what} uses plain http on loopback ({url}); "
+                     f"allowed for local testing only"))
+        return
+    raise ValueError(f"{what} MUST use https (OAuth 2.1 §1.5): {url!r}")
+
+
+def _canonical_resource_uri(url):
+    """Canonical MCP server URI for the RFC 8707 ``resource`` parameter
+    (MCP Authorization, "Canonical Server URI"): lowercase scheme and host,
+    no trailing slash (assumed not semantically significant), no fragment, no
+    userinfo. Raises ValueError otherwise."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.fragment:
+        raise ValueError(f"resource URI MUST NOT contain a fragment: {url!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"resource URI MUST NOT contain userinfo: {url!r}")
+    if not parts.scheme or not parts.netloc:
+        raise ValueError(f"resource_url must be absolute: {url!r}")
+    host = (parts.hostname or "").lower()
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    netloc = host if parts.port is None else f"{host}:{parts.port}"
+    return urllib.parse.urlunsplit(
+        (parts.scheme.lower(), netloc, parts.path.rstrip("/"), parts.query, ""))
 
 
 def _http_get_json(url, timeout=15, max_bytes=_MAX_BODY_BYTES, accept=_MCP_ACCEPT,
@@ -358,7 +485,9 @@ def _http_get_json(url, timeout=15, max_bytes=_MAX_BODY_BYTES, accept=_MCP_ACCEP
         resp = _NO_REDIRECT_OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         _print_detail(log_tag, _dump_http_error_lines(e))
-        raise RuntimeError(f"{_format_http_error(e)} at {url}")
+        summary = _format_http_error(e)
+        _close_quietly(e)
+        raise RuntimeError(f"{summary} at {url}")
     except urllib.error.URLError as e:
         print(f"   {log_tag} << URLError: {e.reason}")
         raise RuntimeError(f"Failed to fetch ({e.reason}) at {url}")
@@ -415,43 +544,92 @@ def _build_origin_metadata_url(resource_url, suffix="oauth-protected-resource"):
     return f"{parts.scheme}://{parts.netloc}/.well-known/{suffix}"
 
 
-def _validate_resource(metadata, expected_resource_url, via=""):
-    """RFC 9728 §3.3: metadata['resource'] must match the resource we fetched
-    it for. Warn-only here, to tolerate Cisco GW normalization differences
-    rather than rejecting the data outright.
+def _validate_resource(metadata, expected_resource_url, via="", strict=True):
+    """RFC 9728 §3.3: metadata['resource'] MUST match the resource it was
+    fetched for; on mismatch the metadata MUST NOT be used.
+
+    With strict=True (default) a mismatch raises RuntimeError, so discovery
+    falls through to the next route. With strict=False
+    (oauth.allow_resource_mismatch=true) it only warns, to tolerate gateways
+    that normalize the resource path differently.
     """
     if not isinstance(metadata, dict):
         return
     got = metadata.get("resource")
     exp = (expected_resource_url or "").rstrip("/")
     if got and str(got).rstrip("/") != exp:
-        print(yellow(
-            f"   [discover] resource mismatch via {via}: "
-            f"metadata.resource={got!r} expected~={exp!r} (continuing; "
-            f"RFC 9728 §3.3 says data MUST NOT be used if mismatched)"))
+        msg = (f"resource mismatch via {via}: metadata.resource={got!r} "
+               f"expected={exp!r} (RFC 9728 §3.3: metadata MUST NOT be used)")
+        if strict:
+            raise RuntimeError(msg)
+        print(yellow(f"   [discover] {msg} — tolerated by "
+                     f"oauth.allow_resource_mismatch=true"))
+
+
+def _build_as_metadata_urls(issuer):
+    """Candidate AS metadata URLs in the order MCP Authorization (2025-11-25)
+    requires clients to try: RFC 8414 §3.1 path insertion first, then OIDC
+    discovery with path insertion, then OIDC discovery with path appending
+    (for issuers that have a path component)."""
+    base = issuer.rstrip("/")
+    parts = urllib.parse.urlsplit(base)
+    path = parts.path.strip("/")
+    root = f"{parts.scheme}://{parts.netloc}"
+    if not path:
+        return [
+            f"{root}/.well-known/oauth-authorization-server",  # RFC 8414
+            f"{root}/.well-known/openid-configuration",        # OIDC Discovery
+        ]
+    return [
+        f"{root}/.well-known/oauth-authorization-server/{path}",  # RFC 8414 §3.1
+        f"{root}/.well-known/openid-configuration/{path}",        # OIDC, path insertion
+        f"{base}/.well-known/openid-configuration",                # OIDC, path appending
+    ]
+
+
+def _validate_as_issuer(metadata, issuer):
+    """RFC 8414 §3.3 / OIDC Discovery: the metadata ``issuer`` MUST be
+    identical to the issuer URL used to locate it (trailing slash tolerated)."""
+    got = metadata.get("issuer") if isinstance(metadata, dict) else None
+    if not got:
+        raise RuntimeError("AS metadata has no 'issuer' field")
+    if str(got).rstrip("/") != issuer.rstrip("/"):
+        raise RuntimeError(
+            f"AS metadata issuer mismatch: metadata.issuer={got!r} "
+            f"expected={issuer!r} (RFC 8414 §3.3: MUST be identical)")
+
+
+def _check_pkce_support(metadata):
+    """MCP Authorization (2025-11-25): clients MUST verify PKCE support through
+    ``code_challenge_methods_supported`` in the AS metadata and refuse to
+    proceed without S256."""
+    methods = metadata.get("code_challenge_methods_supported")
+    if not isinstance(methods, list) or "S256" not in methods:
+        raise RuntimeError(
+            "AS metadata does not advertise PKCE S256 via "
+            f"'code_challenge_methods_supported' (got {methods!r}); MCP clients "
+            "MUST refuse to proceed without PKCE")
 
 
 def fetch_as_metadata(issuer, timeout=15):
-    """Fetch the IdP's metadata.
-    Tries RFC 8414 (oauth-authorization-server), and falls back to
-    OIDC Discovery (openid-configuration) on failure.
-    (Okta/Auth0 use the former; Duo SSO uses the latter)
-    """
-    base = issuer.rstrip("/")
-    candidates = [
-        base + "/.well-known/oauth-authorization-server",  # RFC 8414
-        base + "/.well-known/openid-configuration",        # OIDC Discovery
-    ]
-    last_error = None
-    for url in candidates:
+    """Fetch the IdP's metadata, trying the well-known URLs in the order the
+    MCP Authorization spec requires (see _build_as_metadata_urls). Each
+    candidate must carry an ``issuer`` identical to the one used to locate it
+    (RFC 8414 §3.3)."""
+    errors = []
+    for url in _build_as_metadata_urls(issuer):
         print(f"   [debug] trying AS metadata: {url}")
         try:
-            return _http_get_json(url, timeout=timeout, accept="application/json",
-                                  log_tag="[debug]")
-        except RuntimeError as e:
+            _require_https(url, "authorization server metadata URL")
+            metadata = _http_get_json(url, timeout=timeout, accept="application/json",
+                                      log_tag="[debug]")
+            _validate_as_issuer(metadata, issuer)
+            return metadata
+        except (RuntimeError, ValueError) as e:
             print(f"   [debug] -> {e}, trying next candidate...")
-            last_error = e
-    raise last_error or RuntimeError("Failed to fetch AS metadata from all candidates")
+            errors.append(f"{url}: {e}")
+    raise RuntimeError("Failed to fetch AS metadata from all candidates: "
+                      + " | ".join(errors))
 
 
 def register_client(registration_endpoint, redirect_uri, scope,
@@ -468,7 +646,7 @@ def register_client(registration_endpoint, redirect_uri, scope,
     Fixed metadata (tool behavior):
       grant_types=["authorization_code"], response_types=["code"]
     Derivable from existing config:
-      redirect_uris=[redirect_uri], scope=scope
+      redirect_uris=[redirect_uri], scope=scope (omitted when empty)
     Customizable via caller (defaults shown):
       client_name, token_endpoint_auth_method
     Optional Initial Access Token (RFC 7591 §3.2.1):
@@ -480,8 +658,9 @@ def register_client(registration_endpoint, redirect_uri, scope,
         "grant_types": ["authorization_code"],
         "response_types": ["code"],
         "token_endpoint_auth_method": token_endpoint_auth_method,
-        "scope": scope,
     }
+    if scope:
+        metadata["scope"] = scope
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -498,6 +677,7 @@ def register_client(registration_endpoint, redirect_uri, scope,
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
+        _close_quietly(e)
         hint = ""
         if e.code in (401, 403):
             hint = (" (hint: AS may require an Initial Access Token "
@@ -528,6 +708,7 @@ def fetch_protected_resource_metadata(meta_url, timeout=15):
     is handled by _build_resource_metadata_url / _build_origin_metadata_url.
     """
     print(f"   [discover] trying protected resource metadata: {meta_url}")
+    _require_https(meta_url, "protected resource metadata URL")
     return _http_get_json(meta_url, timeout=timeout)
 
 
@@ -549,8 +730,8 @@ def _extract_issuer_from_protected_metadata(metadata):
 def _probe_401_challenge(resource_url, timeout=15):
     """[Route B] Trigger a 401 by sending an unauthenticated JSON-RPC
     `initialize`, read the `WWW-Authenticate` header to find a
-    `resource_metadata` URL, and fetch that metadata document. Returns the
-    parsed JSON.
+    `resource_metadata` URL (and the challenge `scope`, if any), and fetch
+    that metadata document. Returns (parsed JSON, challenge scope or None).
 
     Uses the no-redirect opener and never reads the 401 body, so an
     event-stream or HTML 401 cannot block us.
@@ -565,7 +746,7 @@ def _probe_401_challenge(resource_url, timeout=15):
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": LATEST_PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {"name": "mcpTester", "version": "1.0.0"},
         },
@@ -579,6 +760,7 @@ def _probe_401_challenge(resource_url, timeout=15):
         resp = _NO_REDIRECT_OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         _print_detail("[discover]", _dump_http_error_lines(e))
+        _close_quietly(e)
         if e.code != 401:
             raise RuntimeError(
                 f"Expected 401 challenge but got HTTP {e.code} "
@@ -590,14 +772,18 @@ def _probe_401_challenge(resource_url, timeout=15):
                 "401 returned without a WWW-Authenticate header "
                 f"(header was empty; status {_format_http_error(e)})"
             )
-        meta_url = _parse_resource_metadata_param(www_auth)
+        meta_url = _parse_www_auth_param(www_auth, "resource_metadata")
         if not meta_url:
             raise RuntimeError(
                 "WWW-Authenticate has no resource_metadata parameter "
                 f"(header: {www_auth[:200]!r})"
             )
+        scope = _parse_www_auth_param(www_auth, "scope")
+        if scope:
+            print(f"   [discover] 401 challenge scope: {scope}")
         print(f"   [discover] 401 resource_metadata pointed to: {meta_url}")
-        return _http_get_json(meta_url, timeout=timeout)
+        _require_https(meta_url, "protected resource metadata URL")
+        return _http_get_json(meta_url, timeout=timeout), scope
     except urllib.error.URLError as e:
         print(f"   [discover] << URLError: {e.reason}")
         raise RuntimeError(f"Failed to reach resource for 401 probe ({e.reason})")
@@ -616,7 +802,7 @@ def _probe_401_challenge(resource_url, timeout=15):
     )
 
 
-def discover_issuer(resource_url, timeout=15):
+def discover_issuer(resource_url, timeout=15, allow_resource_mismatch=False):
     """Discover the authorization server (issuer) URI from the protected
     resource (MCP server) per RFC 9728. Used only when `issuer` is not set.
 
@@ -625,48 +811,59 @@ def discover_issuer(resource_url, timeout=15):
       A1) RFC §3 strict well-known (host/path insertion)
       A2) origin well-known fallback (path ignored)
 
-    Returns the discovered issuer URI. Raises RuntimeError if all routes fail.
+    Returns (issuer, protected resource metadata, challenge scope). The
+    challenge scope is the `scope` from the 401 WWW-Authenticate header on
+    route B (None otherwise). Raises RuntimeError if all routes fail.
+
+    RFC 9728 §3.3: metadata whose `resource` does not match the MCP server
+    URL MUST NOT be used, so such a route fails — unless
+    allow_resource_mismatch=True (oauth.allow_resource_mismatch), which
+    downgrades the mismatch to a warning.
     """
     resource = resource_url.rstrip("/")
+    strict = not allow_resource_mismatch
+    route_errors = []
     print(f"   [discover] issuer not configured; discovering via RFC 9728: {resource}")
 
     # Route B: 401 challenge (RFC 9728 §5 — the WWW-Authenticate hint wins)
     try:
-        metadata = _probe_401_challenge(resource, timeout=timeout)
-        _validate_resource(metadata, resource, via="401 challenge")
+        metadata, challenge_scope = _probe_401_challenge(resource, timeout=timeout)
+        _validate_resource(metadata, resource, via="401 challenge", strict=strict)
         issuer = _extract_issuer_from_protected_metadata(metadata)
         print(f"   {green('[discover] found AS via 401 WWW-Authenticate:')} {issuer}")
-        return issuer
+        return issuer, metadata, challenge_scope
     except Exception as e:
         print(f"   {yellow('[discover] Route B (401 challenge) failed')} ({e})")
+        route_errors.append(f"401 challenge: {e}")
 
     # Route A1: RFC 9728 §3 strict well-known (host/path insertion)
     strict_url = _build_resource_metadata_url(resource)
     try:
         metadata = fetch_protected_resource_metadata(strict_url, timeout=timeout)
-        _validate_resource(metadata, resource, via="RFC §3.1 strict path")
+        _validate_resource(metadata, resource, via="RFC §3.1 strict path", strict=strict)
         issuer = _extract_issuer_from_protected_metadata(metadata)
         print(f"   {green('[discover] found AS via RFC 9728 §3 path:')} {issuer}")
-        return issuer
+        return issuer, metadata, None
     except Exception as e:
         print(f"   {yellow('[discover] Route A1 (RFC strict path) failed')} ({e})")
+        route_errors.append(f"strict path: {e}")
 
     # Route A2: origin well-known fallback (path ignored)
     origin_url = _build_origin_metadata_url(resource)
     try:
         metadata = fetch_protected_resource_metadata(origin_url, timeout=timeout)
-        _validate_resource(metadata, resource, via="origin fallback")
+        _validate_resource(metadata, resource, via="origin fallback", strict=strict)
         issuer = _extract_issuer_from_protected_metadata(metadata)
         print(f"   {green('[discover] found AS via origin well-known:')} {issuer}")
-        return issuer
+        return issuer, metadata, None
     except Exception as e:
         print(f"   {yellow('[discover] Route A2 (origin fallback) failed')} ({e})")
+        route_errors.append(f"origin fallback: {e}")
 
     raise RuntimeError(
-        "RFC 9728 discovery exhausted all routes (401 challenge, strict path, "
-        f"origin fallback) for {resource}. Set 'issuer' manually in "
-        "mcp_tester_config.json."
-    )
+        "RFC 9728 discovery exhausted all routes for " + resource + ": "
+        + " | ".join(route_errors)
+        + ". Set 'issuer' manually in mcp_tester_config.json.")
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -708,6 +905,7 @@ def wait_for_callback(redirect_uri, expected_state, timeout=300):
     while httpd.auth_params is None and time.time() - started < timeout:
         time.sleep(0.2)
     httpd.shutdown()
+    httpd.server_close()
     thread.join(timeout=5)
 
     if httpd.auth_params is None:
@@ -746,9 +944,11 @@ def exchange_token(token_endpoint, redirect_uri, client_id, code, code_verifier,
         "Accept": "application/json",
     }
     if client_secret:
-        # Confidential client: send client_id in the Basic auth header
-        credentials = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-        headers["Authorization"] = f"Basic {credentials}"
+        # Confidential client: RFC 6749 §2.3.1 — form-encode client_id and
+        # client_secret, then send them as the Basic auth user name / password.
+        creds = "{}:{}".format(urllib.parse.quote(client_id, safe=""),
+                               urllib.parse.quote(client_secret, safe=""))
+        headers["Authorization"] = "Basic " + base64.b64encode(creds.encode()).decode()
     else:
         # Public client: send client_id in the body
         params["client_id"] = client_id
@@ -762,6 +962,7 @@ def exchange_token(token_endpoint, redirect_uri, client_id, code, code_verifier,
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
+        _close_quietly(e)
         raise RuntimeError(f"Token endpoint returned HTTP {e.code}: {detail[:300]}")
     if "access_token" not in payload:
         raise RuntimeError(f"No access_token in response: {payload}")
@@ -778,8 +979,14 @@ class OAuthClient:
         self.client_secret = (oauth_config.get("client_secret") or "").strip()
         self.redirect_uri = (oauth_config.get("redirect_uri")
                              or "http://localhost:8080/callback")
-        self.scope = oauth_config.get("scope") or "openid profile"
-        self.send_resource = bool(oauth_config.get("send_resource", False))
+        # Scope: an explicitly configured oauth.scope wins; otherwise the spec's
+        # selection strategy (401 challenge scope -> scopes_supported -> omit).
+        self.scope = str(oauth_config.get("scope") or "").strip()
+        self.scope_configured = bool(oauth_config.get("scope"))
+        # RFC 8707 resource parameter: on by default (MCP Authorization MUST).
+        self.send_resource = bool(oauth_config.get("send_resource", True))
+        # RFC 9728 §3.3 resource mismatch: fail by default; true = warn only.
+        self.allow_resource_mismatch = bool(oauth_config.get("allow_resource_mismatch", False))
         self.dcr = bool(oauth_config.get("dcr", False))
         self.dcr_options = oauth_config.get("dcr_options") or {}
         self.config_path = config_path or ""
@@ -791,7 +998,11 @@ class OAuthClient:
         self.access_token = None
 
     def authenticate(self):
-        """Obtain and return a token via the Authorization Code Flow + PKCE."""
+        """Obtain and return a token via the Authorization Code Flow + PKCE,
+        following the MCP Authorization flow: RFC 9728 discovery (when no
+        issuer is configured) -> RFC 8414 AS metadata (issuer + PKCE capability
+        checked) -> optional RFC 7591 DCR -> authorize (RFC 8707 resource,
+        scope per the spec's selection strategy) -> token (same resource)."""
         # Debug: print the loaded config values and the URL being accessed
         issuer_display = (self.issuer or
                           "(not set — will auto-discover via RFC 9728)")
@@ -807,31 +1018,53 @@ class OAuthClient:
             print(f"   [config] client_id     = {self.client_id}")
             print(f"   [config] client_secret = {'(set)' if self.client_secret else '(none)'}")
         print(f"   [config] redirect_uri  = {self.redirect_uri}")
-        print(f"   [config] scope         = {self.scope}")
+        _require_https(self.redirect_uri, "redirect_uri")  # OAuth 2.1 §1.5
         if self.send_resource:
             if not self.resource_url:
                 raise ValueError(
                     "send_resource is enabled but no resource URL (server URL) "
                     "is available to send"
                 )
-            print(f"   [config] resource      = {self.resource_url}  (RFC 8707)")
+            print(f"   [config] resource      = {self.resource_url}  "
+                  f"(RFC 8707; sent on authorize + token requests)")
+        else:
+            print(yellow(
+                "   [config] resource      = (NOT sent: oauth.send_resource=false) "
+                "MCP Authorization requires clients to send the RFC 8707 resource "
+                "parameter on every authorization and token request (MUST)"))
 
         print(cyan("   Starting discovery flow ..."))
 
-        # If issuer is not configured, discover it from the resource (RFC 9728)
+        # If issuer is not configured, discover it from the resource (RFC 9728).
+        # Discovery also yields the scope hints of the spec's selection strategy:
+        # the 401 challenge's `scope` and the PRM's `scopes_supported`.
+        challenge_scope = None
+        scopes_supported = None
         if not self.issuer:
             if not self.resource_url:
                 raise ValueError(
                     "issuer is not configured and no resource URL is available "
                     "to discover it from"
                 )
-            self.issuer = discover_issuer(self.resource_url, self.timeout)
+            self.issuer, prm, challenge_scope = discover_issuer(
+                self.resource_url, self.timeout,
+                allow_resource_mismatch=self.allow_resource_mismatch)
+            if isinstance(prm, dict):
+                scopes_supported = prm.get("scopes_supported")
 
         metadata = fetch_as_metadata(self.issuer, self.timeout)
         authorize_ep = metadata.get("authorization_endpoint")
         token_ep = metadata.get("token_endpoint")
         if not authorize_ep or not token_ep:
             raise ValueError("AS metadata is missing authorization/token endpoint")
+        _require_https(authorize_ep, "authorization_endpoint")
+        _require_https(token_ep, "token_endpoint")
+        # MCP Authorization (2025-11-25): refuse to proceed unless the AS
+        # metadata proves PKCE S256 support.
+        _check_pkce_support(metadata)
+
+        scope = self._select_scope(challenge_scope, scopes_supported)
+        self.scope = scope
 
         # Dynamic Client Registration (RFC 7591): when enabled and no client_id
         # is configured yet, register a fresh client, persist the obtained
@@ -853,11 +1086,12 @@ class OAuthClient:
                         "this IdP). Set oauth.dcr=false and configure "
                         "client_id/client_secret manually."
                     )
+                _require_https(registration_ep, "registration_endpoint")
                 print(f"   [dcr] registering client at {registration_ep} ...")
                 reg = register_client(
                     registration_endpoint=registration_ep,
                     redirect_uri=self.redirect_uri,
-                    scope=self.scope,
+                    scope=scope,
                     client_name=self.dcr_options.get("client_name", "mcpTester"),
                     token_endpoint_auth_method=self.dcr_options.get(
                         "token_endpoint_auth_method", "none"),
@@ -885,12 +1119,15 @@ class OAuthClient:
             "response_type": "code",
             "client_id": self.client_id,
             "redirect_uri": self.redirect_uri,
-            "scope": self.scope,
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
         }
+        if scope:
+            params["scope"] = scope
         if self.send_resource:
+            # RFC 8707: MUST identify the MCP server the token is for, and MUST
+            # be sent whether or not the AS advertises support.
             params["resource"] = self.resource_url
         query = urllib.parse.urlencode(params)
         url = f"{authorize_ep}?{query}"
@@ -908,6 +1145,30 @@ class OAuthClient:
             self.client_secret, resource=resource_val
         )
         return self.access_token
+
+    def _select_scope(self, challenge_scope, scopes_supported):
+        """Scope selection strategy (MCP Authorization 2025-11-25, SHOULD):
+
+          1. an explicitly configured ``oauth.scope`` wins (operator knowledge)
+          2. else the ``scope`` parameter of the 401 WWW-Authenticate challenge
+          3. else all of the PRM's ``scopes_supported``
+          4. else the ``scope`` parameter is omitted
+        """
+        if self.scope_configured:
+            print(f"   [config] scope         = {self.scope}  (oauth.scope)")
+            return self.scope
+        if challenge_scope:
+            print(f"   [config] scope         = {challenge_scope}  "
+                  f"(401 WWW-Authenticate challenge)")
+            return challenge_scope
+        if isinstance(scopes_supported, list) and scopes_supported:
+            joined = " ".join(str(s) for s in scopes_supported)
+            print(f"   [config] scope         = {joined}  (PRM scopes_supported)")
+            return joined
+        print("   [config] scope         = (omitted: no oauth.scope, no challenge "
+              "scope, no scopes_supported)")
+        return ""
+
 
     def _save_credentials(self):
         """Persist the DCR-obtained client_id/client_secret into the config
@@ -974,8 +1235,29 @@ SINGLE_TOOL_ARGUMENTS = {
 EXPECTED_FAILURE_TOOLS = {"diag_fail"}
 
 
+class _SessionExpired(Exception):
+    """HTTP 404 on a request that carried an Mcp-Session-Id: the server has
+    terminated the session (Streamable HTTP, Session Management)."""
+
+
 class MCPTester:
-    """Client that performs a quick verification of the MCP server."""
+    """Client that performs a quick verification of the MCP server.
+
+    Implements the MCP lifecycle over Streamable HTTP: initialize ->
+    notifications/initialized -> requests, with protocol-version negotiation,
+    capability-aware request gating, Mcp-Session-Id / MCP-Protocol-Version
+    headers on every request after initialization, automatic re-initialization
+    when the server ends the session (404), SSE resume (GET + Last-Event-ID)
+    when the server closes the connection before the response, and an HTTP
+    DELETE to terminate the session when done.
+    """
+
+    #: SSE resumes (GET + Last-Event-ID) allowed per request
+    MAX_SSE_RESUMES = 3
+    #: SSE reconnection time when the server sends no `retry` field (ms)
+    DEFAULT_SSE_RETRY_MS = 3000
+    #: upper bound on the `retry` wait (ms) so a test run cannot stall
+    MAX_SSE_RETRY_WAIT_MS = 10000
 
     def __init__(self, base_url, oauth_client=None, timeout=15):
         self.base_url = base_url.rstrip("/")
@@ -985,12 +1267,10 @@ class MCPTester:
         self.failed = 0
         self.warnings = 0
         self.oauth_client = oauth_client
-        # Streamable HTTP session state (MCP spec, "Session Management").
-        # A server MAY issue `Mcp-Session-Id` with the InitializeResult; if it
-        # does, the client MUST echo it on every subsequent HTTP request.
+        # Session state established by initialize (None until then)
         self.session_id = None
-        # Version negotiated at initialize; advertised via MCP-Protocol-Version.
-        self.protocol_version = None
+        self.negotiated_version = None
+        self.server_capabilities = None
 
     def _next_id(self):
         self._id += 1
@@ -1022,6 +1302,12 @@ class MCPTester:
             msg += f"\n     {detail}"
         print(msg)
 
+    def _skip(self, label, detail=""):
+        msg = f"  ⏭️ {label}"
+        if detail:
+            msg += f"\n     {detail}"
+        print(msg)
+
     @staticmethod
     def _err_text(error):
         code = error.get("code")
@@ -1029,13 +1315,37 @@ class MCPTester:
         meaning = JSONRPC_ERRORS.get(code, "")
         return f"code={code} ({meaning}): {msg}" if meaning else f"code={code}: {msg}"
 
-    def _auth_headers(self, extra=None):
+    def _has_capability(self, name):
+        """True when the server advertised ``name`` in its capabilities."""
+        return isinstance(self.server_capabilities, dict) and name in self.server_capabilities
+
+    def _http_error(self, e, what):
+        """Normalize an HTTPError into a RuntimeError carrying status + body."""
+        try:
+            body = e.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            body = ""
+        _close_quietly(e)
+        return RuntimeError(f"HTTP {e.code} {e.reason} on {what}; response body: {body[:300]}")
+
+    # --- HTTP communication ---
+    def _base_headers(self, extra=None, with_version=True):
+        """Headers shared by every request to the MCP endpoint.
+
+        Authorization on every request (OAuth 2.1 §5.1.1), the negotiated
+        MCP-Protocol-Version (Streamable HTTP: MUST on all requests after
+        initialization) and the Mcp-Session-Id once the server assigned one
+        (MUST on all subsequent requests).
+        """
         headers = dict(extra or {})
         if self.oauth_client and self.oauth_client.access_token:
             headers["Authorization"] = f"Bearer {self.oauth_client.access_token}"
+        if with_version and self.negotiated_version:
+            headers["MCP-Protocol-Version"] = self.negotiated_version
+        if self.session_id:
+            headers["MCP-Session-Id"] = self.session_id
         return headers
 
-    # --- HTTP communication ---
     def _get(self, url=None):
         """GET the endpoint. Returns (status, body, content_type).
 
@@ -1047,14 +1357,14 @@ class MCPTester:
 
         So when the response is an event stream, drain only a single capped
         chunk and return an empty body — the health check only needs the
-        status line to confirm the server is up. JSON bodies are read with
-        the same hard cap so no response can ever block us unbounded.
+        status line to confirm the server is up. JSON bodies are read with the
+        same hard cap so no response can ever block us unbounded.
         """
         target = url or self.base_url
         print(f"   → GET {target}")
         req = urllib.request.Request(
             target, method="GET",
-            headers=self._auth_headers({"Accept": _MCP_ACCEPT}))
+            headers=self._base_headers({"Accept": _MCP_ACCEPT}))
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             status = resp.status
             ct = resp.headers.get("Content-Type", "") or ""
@@ -1076,148 +1386,230 @@ class MCPTester:
                 return status, "", ct
             return status, body, ct
 
-    def _rpc_headers(self, extra=None):
-        """Headers for JSON-RPC requests, including the MCP session headers.
+    def _send_jsonrpc_request(self, payload):
+        """POST one JSON-RPC request and return its response object.
 
-        Per the MCP spec, once the server has issued `Mcp-Session-Id` the client
-        MUST send it on every subsequent request, and MUST send
-        `MCP-Protocol-Version` with the version negotiated at initialize.
+        Handles both Streamable HTTP response shapes (JSON body / SSE stream),
+        skips notifications the server may send before the response, resumes
+        the SSE stream (GET + Last-Event-ID) when the server closes the
+        connection before the response, and records the Mcp-Session-Id when
+        the server assigns one. Raises _SessionExpired on 404 with a session,
+        RuntimeError on other HTTP / protocol errors.
         """
-        headers = dict(extra or {})
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
-        if self.protocol_version:
-            headers["MCP-Protocol-Version"] = self.protocol_version
-        return self._auth_headers(headers)
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        # Show the exact outgoing request so 404/4xx/5xx causes are visible:
+        # the HTTP method, the target URL, and the JSON-RPC body.
+        print(f"   → POST {self.base_url}")
+        print(f"     JSON-RPC method={payload.get('method')}  body={data.decode('utf-8')}")
+        is_initialize = payload.get("method") == "initialize"
+        req = urllib.request.Request(
+            self.base_url,
+            data=data,
+            headers=self._base_headers(
+                {"Content-Type": "application/json", "Accept": _MCP_ACCEPT},
+                with_version=not is_initialize),
+            method="POST",
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and self.session_id:
+                _close_quietly(e)
+                raise _SessionExpired() from e
+            raise self._http_error(
+                e, f"POST {self.base_url} (JSON-RPC method={payload.get('method')})") from e
+        with resp:
+            sid = resp.headers.get("Mcp-Session-Id")
+            if sid:
+                self.session_id = sid.strip()
+            ct = resp.headers.get("Content-Type", "") or ""
+            if "text/event-stream" in ct.lower():
+                return self._read_stream_response(resp, payload["id"])
+            try:
+                body = _read_capped(resp).decode("utf-8", errors="replace")
+            except (socket.timeout, TimeoutError) as e:
+                raise RuntimeError(
+                    f"Timed out reading JSON response from {self.base_url} "
+                    f"(JSON-RPC method={payload.get('method')})") from e
+            return self._parse_json_body(body, payload["id"])
 
-    def _post_jsonrpc(self, method, params=None, _retried=False):
+    def _parse_json_body(self, body, expected_id):
+        try:
+            message = json.loads(body)
+        except json.JSONDecodeError:
+            raise RuntimeError(
+                f"Invalid JSON response from {self.base_url}; body[:300]={body[:300]!r}")
+        found = _match_jsonrpc_response(message, expected_id)
+        if found is None:
+            raise RuntimeError(
+                f"JSON-RPC response id mismatch: expected id={expected_id}, "
+                f"got body[:300]={body[:300]!r}")
+        return found
+
+    def _read_stream_response(self, resp, expected_id):
+        """Read an SSE response stream until the JSON-RPC response arrives.
+
+        2025-11-25 lets the server close the connection before the response
+        (to avoid long-lived connections). When that happens after an event
+        id was received, resume via GET + Last-Event-ID after the server's
+        ``retry`` interval (the client MUST respect it), at most
+        MAX_SSE_RESUMES times.
+        """
+        parser = _SseParser()
+        message = _read_sse_response(resp, parser, expected_id)
+        resumes = 0
+        while message is None and parser.last_event_id is not None and resumes < self.MAX_SSE_RESUMES:
+            wait_ms = (parser.retry_ms if parser.retry_ms is not None
+                       else self.DEFAULT_SSE_RETRY_MS)
+            resumes += 1
+            print(yellow(
+                f"   … SSE connection closed before the response; resuming with "
+                f"Last-Event-ID={parser.last_event_id!r} in {wait_ms} ms "
+                f"(retry field: {'server' if parser.retry_ms is not None else 'default'})"))
+            time.sleep(min(wait_ms, self.MAX_SSE_RETRY_WAIT_MS) / 1000.0)
+            resp = self._open_sse_stream(parser.last_event_id)
+            if resp is None:
+                break
+            with resp:
+                message = _read_sse_response(resp, parser, expected_id)
+        if message is None:
+            raise RuntimeError(
+                f"No JSON-RPC response for id={expected_id} on the SSE stream from "
+                f"{self.base_url} (stream ended or timed out before the response)")
+        return message
+
+    def _open_sse_stream(self, last_event_id):
+        """GET the MCP endpoint to (re)open the server's SSE stream
+        (Streamable HTTP, Resumability): Accept: text/event-stream plus
+        Last-Event-ID. Returns the open response or None on HTTP errors."""
+        headers = self._base_headers({"Accept": "text/event-stream"})
+        if last_event_id is not None:
+            headers["Last-Event-ID"] = last_event_id
+        print(f"   → GET {self.base_url}  (resume SSE stream, Last-Event-ID={last_event_id})")
+        req = urllib.request.Request(self.base_url, method="GET", headers=headers)
+        try:
+            return urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            print(yellow(f"   … SSE resume failed: HTTP {e.code} {e.reason}"))
+            _close_quietly(e)
+            return None
+        except urllib.error.URLError as e:
+            print(yellow(f"   … SSE resume failed: {e.reason}"))
+            return None
+
+    def _post_jsonrpc(self, method, params=None, _retry=True):
+        """Send a JSON-RPC request and return the response object (with either
+        ``result`` or ``error``). When the server has terminated the session
+        (HTTP 404 on a request carrying Mcp-Session-Id), start a new session
+        (initialize + notifications/initialized) and retry the request once."""
         payload = {
             "jsonrpc": "2.0",
             "id": self._next_id(),
             "method": method,
             "params": params or {},
         }
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        # Show the exact outgoing request so 404/4xx/5xx causes are visible:
-        # the HTTP method, the target URL, and the JSON-RPC body.
-        print(f"   → POST {self.base_url}")
-        print(f"     JSON-RPC method={method}  body={data.decode('utf-8')}")
-        req = urllib.request.Request(
-            self.base_url,
-            data=data,
-            headers=self._rpc_headers({
-                "Content-Type": "application/json",
-                "Accept": _MCP_ACCEPT,
-            }),
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                ct = resp.headers.get("Content-Type", "") or ""
-                # The session id arrives ON the InitializeResult response and
-                # must be reused by every later request (see _rpc_headers).
-                issued_session = resp.headers.get("Mcp-Session-Id")
-                if issued_session:
-                    self.session_id = issued_session
-                # Adopt the version the server negotiated, if it advertises it.
-                negotiated = resp.headers.get("MCP-Protocol-Version")
-                if negotiated:
-                    self.protocol_version = negotiated
-                # Streamable HTTP may keep the connection open after delivering
-                # the JSON-RPC message (SSE) — read just enough (first event or
-                # a capped JSON body) instead of blocking until EOF/timeout.
-                body = _read_jsonrpc_body(resp, ct)
-        except urllib.error.HTTPError as e:
-            resp_body = e.read().decode("utf-8", errors="replace").strip()
-            # MCP spec: a 404 in reply to a request carrying Mcp-Session-Id
-            # means the server ended the session; the client MUST start a new
-            # one by sending a fresh initialize (without a session id).
-            if e.code == 404 and self.session_id and not _retried:
-                self._warn(
-                    "session expired (HTTP 404) — starting a new session",
-                    f"re-running initialize ({method} will be retried once)")
-                self._initialize_session()
-                self._send_notification("notifications/initialized")
-                return self._post_jsonrpc(method, params, _retried=True)
-            raise RuntimeError(
-                f"HTTP {e.code} {e.reason} on POST {self.base_url} "
-                f"(JSON-RPC method={method}); response body: {resp_body[:300]}"
-            )
+            return self._send_jsonrpc_request(payload)
+        except _SessionExpired:
+            if not _retry:
+                raise RuntimeError(
+                    "Session expired again (HTTP 404 with Mcp-Session-Id) right after "
+                    "re-initialization") from None
+            print(yellow("   … session expired (HTTP 404 with Mcp-Session-Id); "
+                         "starting a new session"))
+            self._establish_session()
+            return self._post_jsonrpc(method, params, _retry=False)
 
-        # Streamable HTTP may return the JSON-RPC message inside an SSE
-        # envelope (Content-Type: text/event-stream). Unwrap it before parsing.
-        if "text/event-stream" in ct.lower():
-            body = _parse_sse_payload(body)
+    # --- Lifecycle ---
+    def _do_initialize(self):
+        """Send the InitializeRequest and negotiate. Returns the InitializeResult.
 
-        try:
-            return json.loads(body)
-        except json.JSONDecodeError:
+        A new session starts here: a previous Mcp-Session-Id is dropped and the
+        one assigned in the response (if any) is adopted. The server's
+        protocolVersion MUST be one this client supports (lifecycle: otherwise
+        the client SHOULD disconnect).
+        """
+        self.session_id = None
+        self.negotiated_version = None
+        message = self._send_jsonrpc_request({
+            "jsonrpc": "2.0",
+            "id": self._next_id(),
+            "method": "initialize",
+            "params": {
+                "protocolVersion": LATEST_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "mcpTester", "version": "1.0.0"},
+            },
+        })
+        if "error" in message:
+            raise RuntimeError(self._err_text(message["error"]))
+        result = message.get("result") or {}
+        version = result.get("protocolVersion")
+        if version not in SUPPORTED_PROTOCOL_VERSIONS:
+            supported = ", ".join(SUPPORTED_PROTOCOL_VERSIONS)
             raise RuntimeError(
-                f"Invalid JSON response on POST {self.base_url} "
-                f"(JSON-RPC method={method}); content-type={ct!r}; "
-                f"body[:300]={body[:300]!r}"
-            )
+                f"server protocolVersion={version!r} is not supported by mcpTester "
+                f"(supported: {supported}); disconnecting (lifecycle version negotiation)")
+        self.negotiated_version = version
+        self.server_capabilities = result.get("capabilities") or {}
+        return result
 
     def _send_notification(self, method, params=None):
-        """POST a JSON-RPC notification (a message without an ``id``).
-
-        The spec requires the server to answer an accepted notification with
-        HTTP 202 Accepted and no body, so the response is only drained.
-        """
+        """POST a JSON-RPC notification (no id). The server MUST answer 202
+        Accepted with no body (Streamable HTTP); the body is never read so a
+        held-open stream cannot block. Returns the HTTP status."""
         payload = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             payload["params"] = params
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        print(f"   → POST {self.base_url}  (notification: {method})")
+        data = json.dumps(payload).encode("utf-8")
+        print(f"   → POST {self.base_url}")
+        print(f"     JSON-RPC notification method={method}  body={data.decode('utf-8')}")
         req = urllib.request.Request(
             self.base_url,
             data=data,
-            headers=self._rpc_headers({
+            headers=self._base_headers({
                 "Content-Type": "application/json",
                 "Accept": _MCP_ACCEPT,
             }),
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                status = resp.status
-                try:
-                    _read_capped(resp)  # normally empty; never block on a stream
-                except Exception:
-                    pass
-                return status
+            resp = urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
-            resp_body = e.read().decode("utf-8", errors="replace").strip()
-            raise RuntimeError(
-                f"HTTP {e.code} {e.reason} on POST {self.base_url} "
-                f"(notification={method}); response body: {resp_body[:300]}"
-            )
+            raise self._http_error(e, f"POST {self.base_url} (notification {method})") from e
+        with resp:
+            return getattr(resp, "status", None) or resp.getcode()
 
-    def _initialize_session(self):
-        """Send ``initialize`` and record the session id / negotiated version."""
-        self.session_id = None            # a new session starts unbound
-        self.protocol_version = None      # ...and without an agreed version yet
-        resp = self._post_jsonrpc("initialize", {
-            "protocolVersion": MCP_LATEST_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "mcpTester", "version": "1.0.0"},
-        })
-        if "error" in resp:
-            raise RuntimeError(self._err_text(resp["error"]))
-        result = resp.get("result", {})
-        # The server's answer is authoritative for later MCP-Protocol-Version.
-        self.protocol_version = (
-            result.get("protocolVersion") or self.protocol_version
-        )
-        return resp
+    def _establish_session(self):
+        """initialize -> notifications/initialized (lifecycle: the client MUST
+        send the notification after a successful initialize)."""
+        result = self._do_initialize()
+        self._send_notification("notifications/initialized")
+        return result
 
-    def step_initialized(self):
-        """Send the mandatory ``notifications/initialized`` readiness signal."""
+    def _close_session(self):
+        """Terminate the session with HTTP DELETE (Streamable HTTP: clients
+        SHOULD once they no longer need it). 405 means the server does not
+        allow clients to terminate sessions."""
+        if not self.session_id:
+            return
+        print(f"   → DELETE {self.base_url}  (terminate session {self.session_id[:8]}…)")
+        req = urllib.request.Request(
+            self.base_url, method="DELETE",
+            headers=self._base_headers({"Accept": _MCP_ACCEPT}))
         try:
-            status = self._send_notification("notifications/initialized")
-            self._ok("notifications/initialized sent", f"HTTP {status}")
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+            print(f"     session terminated (HTTP {status})")
+        except urllib.error.HTTPError as e:
+            _close_quietly(e)
+            if e.code == 405:
+                print("     server does not allow session termination (HTTP 405)")
+            else:
+                self._warn("Session termination failed",
+                           f"DELETE {self.base_url} returned HTTP {e.code} {e.reason}")
         except Exception as e:
-            self._fail("notifications/initialized", str(e))
+            self._warn("Session termination failed", str(e))
 
     # --- Steps ---
     def step_oauth(self):
@@ -1257,6 +1649,7 @@ class MCPTester:
                            f"v{data.get('version', '?')} | {data.get('message', '')}")
             self._ok(f"Server is responding (HTTP {status})", detail)
         except urllib.error.HTTPError as e:
+            _close_quietly(e)
             # 4xx that means "server is up but rejects this request" (auth
             # required, GET not supported, etc.) still proves the server is
             # reachable, so treat them as success and continue to next steps.
@@ -1295,23 +1688,40 @@ class MCPTester:
                 self._fail("Health check failed", str(e))
 
     def step_initialize(self):
+        """initialize -> notifications/initialized. Returns True on success."""
         self._section("2. initialize")
         try:
-            resp = self._initialize_session()
-            result = resp.get("result", {})
-            info = result.get("serverInfo", {})
-            caps = list((result.get("capabilities") or {}).keys())
-            session = self.session_id or "(none — stateless server)"
-            self._ok(
-                f"Initialized: {info.get('name', '?')} v{info.get('version', '?')}",
-                f"protocolVersion={result.get('protocolVersion', '?')} "
-                f"| capabilities={caps} | session={session}",
-            )
+            result = self._do_initialize()
         except Exception as e:
             self._fail("initialize", str(e))
+            return False
+        info = result.get("serverInfo", {})
+        caps = list((result.get("capabilities") or {}).keys())
+        session = f"{self.session_id[:8]}…" if self.session_id else "(none — stateless server)"
+        detail = (f"protocolVersion={self.negotiated_version} | capabilities={caps} "
+                  f"| session={session}")
+        self._ok(
+            f"Initialized: {info.get('name', '?')} v{info.get('version', '?')}",
+            detail,
+        )
+        try:
+            status = self._send_notification("notifications/initialized")
+        except Exception as e:
+            self._fail("notifications/initialized", str(e))
+            return False
+        if status == 202:
+            self._ok("notifications/initialized", "accepted (HTTP 202 Accepted)")
+        else:
+            self._warn("notifications/initialized",
+                       f"server returned HTTP {status}; Streamable HTTP requires "
+                       f"202 Accepted with no body for notifications")
+        return True
 
     def step_tools_list(self):
         self._section("3. tools/list")
+        if self.server_capabilities is not None and not self._has_capability("tools"):
+            self._skip("tools/list", "server did not advertise the 'tools' capability")
+            return None
         try:
             resp = self._post_jsonrpc("tools/list", {})
             if "error" in resp:
@@ -1338,18 +1748,20 @@ class MCPTester:
             if "error" in resp:
                 self._fail(label, self._err_text(resp["error"]))
                 return
-            contents = resp.get("result", {}).get("content", [])
+            result = resp.get("result") or {}
+            contents = result.get("content", [])
             texts = [c.get("text", "") for c in contents if c.get("type") == "text"]
             preview = texts[0] if texts else "(no text content)"
             if len(preview) > 200:
                 preview = preview[:200] + " ..."
-            # MCP reports tool-level errors inside the result (isError), not as
-            # a JSON-RPC error. Distinguish "failed as designed" from a real one.
-            if resp.get("result", {}).get("isError"):
+            # CallToolResult.isError=true means the tool ran but reported an
+            # error (protocol-level success, operation-level failure). Tools
+            # that are designed to fail are the expected outcome, not a fault.
+            if result.get("isError"):
                 if tool_name in EXPECTED_FAILURE_TOOLS:
-                    self._ok(label, f"expected failure: {preview}")
+                    self._ok(label, f"expected failure (isError=true): {preview}")
                 else:
-                    self._fail(label, f"tool returned an error: {preview}")
+                    self._fail(label, f"isError=true: {preview}")
                 return
             self._ok(label, f"result: {preview}")
         except Exception as e:
@@ -1378,6 +1790,12 @@ class MCPTester:
             self._fail(method, str(e))
 
     # --- Execution ---
+    def _finish(self):
+        """Terminate the session (if any), print the summary, return success."""
+        self._close_session()
+        self._print_summary()
+        return self.failed == 0
+
     def run(self):
         oauth_on = bool(self.oauth_client and self.oauth_client.enabled)
         mode = "OAuth 2.1+PKCE" if oauth_on else "no auth"
@@ -1385,53 +1803,65 @@ class MCPTester:
               + yellow(f"  [{mode}]") + f"  (timeout={self.timeout}s)")
 
         # 0. OAuth authentication (only when enabled)
-        if oauth_on:
-            if not self.step_oauth():
-                self._print_summary()
-                return False
+        if oauth_on and not self.step_oauth():
+            return self._finish()
 
         # 1. Health check (early exit only if the server is unreachable; server
         #    errors such as 4xx/5xx are warnings and still proceed to initialize)
         self.step_health_check()
         if self.failed > 0:
-            self._print_summary()
-            return False
+            return self._finish()
 
-        # 2. initialize (+ the mandatory initialized notification)
-        self.step_initialize()
-        self.step_initialized()
-        # 3. tools/list
+        # 2. initialize (+ notifications/initialized). A failed initialize means
+        #    no valid session: the remaining protocol steps are not run.
+        if not self.step_initialize():
+            self._skip("tools/list, tools/call, ping, prompts/list, resources/list",
+                       "not run: initialize failed (lifecycle: disconnect)")
+            return self._finish()
+
+        # 3. tools/list (only when the server advertised the tools capability)
         tools = self.step_tools_list()
-        tool_names = [t.get("name") for t in (tools or [])]
 
         # 4. tools/call (actually invoke the implemented tools)
         self._section("4. tools/call (invoke implemented tools)")
-        called = False
-        if "get_test_string" in tool_names:
-            self.step_call_tool("get_test_string", {"prefix": "Hello"}, "prefix=Hello")
-            called = True
-        if "echo" in tool_names:
-            self.step_call_tool("echo", {"message": "ping"}, "message=ping")
-            called = True
-        if "check_maintenance" in tool_names:
-            self.step_call_tool("check_maintenance", {}, "read secret_notes.txt")
-            called = True
-        if not called:
-            # Nothing is hardcoded for this server: no tool is guessed because
-            # arbitrary tools may have side effects. Report the available names
-            # so the caller can invoke one explicitly in single-tool mode.
-            print(f"   ℹ️  no known tool on this server; available: "
-                  f"{', '.join(tool_names) if tool_names else '(none)'}")
-            print(f"      invoke one explicitly: {sys.argv[0]} <URL> <TOOL_NAME>")
+        if tools is None:
+            self._skip("tools/call",
+                       "nothing to call (tools/list failed or 'tools' not advertised)")
+        elif not tools:
+            self._skip("tools/call", "server listed no tools")
+        else:
+            tool_names = [t.get("name") for t in tools]
+            called = False
+            if "get_test_string" in tool_names:
+                self.step_call_tool("get_test_string", {"prefix": "Hello"}, "prefix=Hello")
+                called = True
+            if "echo" in tool_names:
+                self.step_call_tool("echo", {"message": "ping"}, "message=ping")
+                called = True
+            if "check_maintenance" in tool_names:
+                self.step_call_tool("check_maintenance", {}, "read secret_notes.txt")
+                called = True
+            if not called:
+                # Nothing is hardcoded for this server: no tool is guessed because
+                # arbitrary tools may have side effects. Report the available names
+                # so the caller can invoke one explicitly in single-tool mode.
+                names = ", ".join(n for n in tool_names if n) or "(none)"
+                print(f"   ℹ️  no known tool on this server; available: {names}")
+                print(f"      invoke one explicitly: {sys.argv[0]} <URL> <TOOL_NAME>")
 
-        # 5. Other features
+        # 5. Other features (only capabilities the server negotiated)
         self._section("5. Other features")
         self.step_simple("ping")
-        self.step_simple("prompts/list")
-        self.step_simple("resources/list")
+        if self._has_capability("prompts"):
+            self.step_simple("prompts/list")
+        else:
+            self._skip("prompts/list", "server did not advertise the 'prompts' capability")
+        if self._has_capability("resources"):
+            self.step_simple("resources/list")
+        else:
+            self._skip("resources/list", "server did not advertise the 'resources' capability")
 
-        self._print_summary()
-        return self.failed == 0
+        return self._finish()
 
     def run_single_tool(self, tool_name):
         """Invoke a single specified tool only:
@@ -1442,20 +1872,24 @@ class MCPTester:
               + yellow(f"  [{mode}, single-tool]") + f"  tool={tool_name}  (timeout={self.timeout}s)")
 
         # 0. OAuth authentication (only when enabled)
-        if oauth_on:
-            if not self.step_oauth():
-                self._print_summary()
-                return False
+        if oauth_on and not self.step_oauth():
+            return self._finish()
 
         # 1. Health check (early exit if the server is unreachable)
         self.step_health_check()
         if self.failed > 0:
-            self._print_summary()
-            return False
+            return self._finish()
 
-        # 2. initialize (+ the mandatory initialized notification)
-        self.step_initialize()
-        self.step_initialized()
+        # 2. initialize
+        if not self.step_initialize():
+            self._skip(f"tools/list, tools/call: {tool_name}",
+                       "not run: initialize failed (lifecycle: disconnect)")
+            return self._finish()
+
+        if not self._has_capability("tools"):
+            self._fail(f"tools/call: {tool_name}",
+                       "server did not advertise the 'tools' capability")
+            return self._finish()
 
         # 3. tools/list — verify the requested tool exists on the server
         self._section("3. tools/list (verify tool exists)")
@@ -1463,19 +1897,16 @@ class MCPTester:
             resp = self._post_jsonrpc("tools/list", {})
         except Exception as e:
             self._fail("tools/list", str(e))
-            self._print_summary()
-            return False
+            return self._finish()
         if "error" in resp:
             self._fail("tools/list", self._err_text(resp["error"]))
-            self._print_summary()
-            return False
+            return self._finish()
         tool_names = [t.get("name", "?") for t in resp.get("result", {}).get("tools", [])]
         if tool_name not in tool_names:
             available = ", ".join(tool_names) if tool_names else "(none)"
             self._fail(f"tools/call: {tool_name}",
                        f"tool not found on server. available: {available}")
-            self._print_summary()
-            return False
+            return self._finish()
         self._ok(f"tools/call: {tool_name}",
                  f"tool exists on server ({len(tool_names)} tool(s) listed)")
 
@@ -1483,8 +1914,7 @@ class MCPTester:
         self._section("4. tools/call (invoke single tool)")
         self.step_call_tool(tool_name, SINGLE_TOOL_ARGUMENTS.get(tool_name, {}))
 
-        self._print_summary()
-        return self.failed == 0
+        return self._finish()
 
     def _print_summary(self):
         total = self.passed + self.failed
@@ -1515,10 +1945,16 @@ def resolve_args(argv):
 
 def main():
     base_url, tool_name = resolve_args(sys.argv)
+    try:
+        # RFC 8707 canonical server URI (also used as the POST target's twin).
+        resource_url = _canonical_resource_uri(base_url)
+    except ValueError as e:
+        print(red(f"❌ Invalid MCP server URL: {e}"))
+        sys.exit(1)
     config_path = "mcp_tester_config.json"
     tester_config = load_tester_config(config_path)
     oauth_client = OAuthClient(
-        tester_config.get("oauth", {}), resource_url=base_url,
+        tester_config.get("oauth", {}), resource_url=resource_url,
         config_path=config_path,
     )
     tester = MCPTester(base_url, oauth_client=oauth_client, timeout=15)
