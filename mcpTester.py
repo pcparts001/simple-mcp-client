@@ -923,6 +923,46 @@ def wait_for_callback(redirect_uri, expected_state, timeout=300):
     return code
 
 
+def ask_for_authorization_code(expected_state, redirect_uri):
+    """Read the authorization code from the terminal instead of a loopback listener.
+
+    Needed when the IdP only accepts https redirect URIs (Duo, Okta, ...): the
+    browser is sent to that https URL (e.g. this MCP server's /oauth/callback,
+    which displays the code), and the operator pastes the code here. PKCE still
+    protects the exchange — only the holder of the verifier can redeem it.
+
+    Accepts the bare code, or the whole redirect URL / query string that was
+    pasted from the browser's address bar (?code=...&state=...).
+    """
+    print()
+    print("── Manual callback ──────────────────────────────────")
+    print("   The browser was sent to:")
+    print(f"     {redirect_uri}")
+    print("   1. Finish the login at the IdP.")
+    print("   2. That page shows the authorization code.")
+    print("   3. Paste it below and press Enter.")
+    try:
+        raw = input("   code> ").strip()
+    except EOFError:
+        raise ValueError("No authorization code provided (stdin closed)") from None
+    if not raw:
+        raise ValueError("No authorization code provided")
+
+    # Tolerate a pasted redirect URL (the browser's address bar) as well as the
+    # bare code, so a redirect that lands in a non-browser can still be pasted.
+    if "code=" in raw:
+        query = urlparse(raw).query or raw.lstrip("?")
+        params = parse_qs(query)
+        state = params.get("state", [""])[0]
+        if state and expected_state and state != expected_state:
+            raise ValueError("State mismatch (possible CSRF attack)")
+        code = params.get("code", [""])[0]
+        if not code:
+            raise ValueError("No authorization code in the pasted value")
+        return code
+    return raw
+
+
 def exchange_token(token_endpoint, redirect_uri, client_id, code, code_verifier,
                    client_secret="", resource="", timeout=30):
     """Exchange the authorization code + PKCE verifier for an access token.
@@ -987,6 +1027,11 @@ class OAuthClient:
         self.send_resource = bool(oauth_config.get("send_resource", True))
         # RFC 9728 §3.3 resource mismatch: fail by default; true = warn only.
         self.allow_resource_mismatch = bool(oauth_config.get("allow_resource_mismatch", False))
+        # Manual callback: an IdP that only accepts https redirect URIs (Duo,
+        # Okta, ...) cannot redirect to a loopback http listener, so the code is
+        # read from the terminal (or --manual-code) instead of from
+        # wait_for_callback(). See the manual_callback docstring in README.
+        self.manual_callback = bool(oauth_config.get("manual_callback", False))
         self.dcr = bool(oauth_config.get("dcr", False))
         self.dcr_options = oauth_config.get("dcr_options") or {}
         self.config_path = config_path or ""
@@ -1138,7 +1183,10 @@ class OAuthClient:
         except Exception:
             pass  # The URL is printed, so it can be opened manually
 
-        code = wait_for_callback(self.redirect_uri, state)
+        if self.manual_callback:
+            code = ask_for_authorization_code(state, redirect_uri)
+        else:
+            code = wait_for_callback(self.redirect_uri, state)
         resource_val = self.resource_url if self.send_resource else ""
         self.access_token = exchange_token(
             token_ep, self.redirect_uri, self.client_id, code, code_verifier,
@@ -1930,21 +1978,25 @@ class MCPTester:
 
 
 def resolve_args(argv):
-    """Resolve (url, tool_name) from argv.
+    """Resolve (url, tool_name, manual_callback) from argv.
     url is argv[1] (or MCP_SERVER_URL env / default);
-    tool_name is argv[2] when present -> single-tool mode."""
-    if len(argv) > 1:
-        url = argv[1]
+    tool_name is argv[2] when present -> single-tool mode.
+    --manual-code anywhere -> prompt for the authorization code instead of
+    waiting on a loopback listener (IdPs with https-only redirect URIs)."""
+    args = [a for a in argv[1:] if a != "--manual-code"]
+    manual_callback = "--manual-code" in argv[1:]
+    if args:
+        url = args[0]
     else:
         url = os.environ.get("MCP_SERVER_URL", "http://localhost:9000")
     if not url.startswith("http://") and not url.startswith("https://"):
         url = "http://" + url
-    tool_name = argv[2] if len(argv) > 2 else None
-    return url, tool_name
+    tool_name = args[1] if len(args) > 1 else None
+    return url, tool_name, manual_callback
 
 
 def main():
-    base_url, tool_name = resolve_args(sys.argv)
+    base_url, tool_name, manual_callback = resolve_args(sys.argv)
     try:
         # RFC 8707 canonical server URI (also used as the POST target's twin).
         resource_url = _canonical_resource_uri(base_url)
@@ -1957,6 +2009,8 @@ def main():
         tester_config.get("oauth", {}), resource_url=resource_url,
         config_path=config_path,
     )
+    if manual_callback:
+        oauth_client.manual_callback = True
     tester = MCPTester(base_url, oauth_client=oauth_client, timeout=15)
     ok = tester.run_single_tool(tool_name) if tool_name else tester.run()
     sys.exit(0 if ok else 1)
