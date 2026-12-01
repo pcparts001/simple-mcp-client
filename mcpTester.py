@@ -197,6 +197,14 @@ _MAX_BODY_BYTES = 65536  # cap when reading response bodies
 # on every request; many MCP gateways reject a single-type Accept with 406/400.
 _MCP_ACCEPT = "application/json, text/event-stream"
 
+# Protocol version requested in `initialize`. The MCP spec says the client MUST
+# send a version it supports and SHOULD send the latest one; the server answers
+# with the version it negotiated, and that answer is what gets advertised in the
+# `MCP-Protocol-Version` header on every later request.
+# (2025-06-18 is the Streamable HTTP revision this tester targets: keep it as
+# the default so older servers that only know 2024-11-05 still negotiate down.)
+MCP_LATEST_PROTOCOL_VERSION = "2025-06-18"
+
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Do not auto-follow 3xx. Surface the redirect as an HTTPError so the
@@ -960,6 +968,11 @@ SINGLE_TOOL_ARGUMENTS = {
     "check_maintenance": {},
 }
 
+# Tools that are designed to fail. The MCP spec reports tool failures inside a
+# successful JSON-RPC result (``isError: true``), so the tester inspects that
+# flag: an error from one of these is the expected outcome, not a failure.
+EXPECTED_FAILURE_TOOLS = {"diag_fail"}
+
 
 class MCPTester:
     """Client that performs a quick verification of the MCP server."""
@@ -972,6 +985,12 @@ class MCPTester:
         self.failed = 0
         self.warnings = 0
         self.oauth_client = oauth_client
+        # Streamable HTTP session state (MCP spec, "Session Management").
+        # A server MAY issue `Mcp-Session-Id` with the InitializeResult; if it
+        # does, the client MUST echo it on every subsequent HTTP request.
+        self.session_id = None
+        # Version negotiated at initialize; advertised via MCP-Protocol-Version.
+        self.protocol_version = None
 
     def _next_id(self):
         self._id += 1
@@ -1057,7 +1076,21 @@ class MCPTester:
                 return status, "", ct
             return status, body, ct
 
-    def _post_jsonrpc(self, method, params=None):
+    def _rpc_headers(self, extra=None):
+        """Headers for JSON-RPC requests, including the MCP session headers.
+
+        Per the MCP spec, once the server has issued `Mcp-Session-Id` the client
+        MUST send it on every subsequent request, and MUST send
+        `MCP-Protocol-Version` with the version negotiated at initialize.
+        """
+        headers = dict(extra or {})
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        if self.protocol_version:
+            headers["MCP-Protocol-Version"] = self.protocol_version
+        return self._auth_headers(headers)
+
+    def _post_jsonrpc(self, method, params=None, _retried=False):
         payload = {
             "jsonrpc": "2.0",
             "id": self._next_id(),
@@ -1072,7 +1105,7 @@ class MCPTester:
         req = urllib.request.Request(
             self.base_url,
             data=data,
-            headers=self._auth_headers({
+            headers=self._rpc_headers({
                 "Content-Type": "application/json",
                 "Accept": _MCP_ACCEPT,
             }),
@@ -1081,12 +1114,31 @@ class MCPTester:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 ct = resp.headers.get("Content-Type", "") or ""
+                # The session id arrives ON the InitializeResult response and
+                # must be reused by every later request (see _rpc_headers).
+                issued_session = resp.headers.get("Mcp-Session-Id")
+                if issued_session:
+                    self.session_id = issued_session
+                # Adopt the version the server negotiated, if it advertises it.
+                negotiated = resp.headers.get("MCP-Protocol-Version")
+                if negotiated:
+                    self.protocol_version = negotiated
                 # Streamable HTTP may keep the connection open after delivering
                 # the JSON-RPC message (SSE) — read just enough (first event or
                 # a capped JSON body) instead of blocking until EOF/timeout.
                 body = _read_jsonrpc_body(resp, ct)
         except urllib.error.HTTPError as e:
             resp_body = e.read().decode("utf-8", errors="replace").strip()
+            # MCP spec: a 404 in reply to a request carrying Mcp-Session-Id
+            # means the server ended the session; the client MUST start a new
+            # one by sending a fresh initialize (without a session id).
+            if e.code == 404 and self.session_id and not _retried:
+                self._warn(
+                    "session expired (HTTP 404) — starting a new session",
+                    f"re-running initialize ({method} will be retried once)")
+                self._initialize_session()
+                self._send_notification("notifications/initialized")
+                return self._post_jsonrpc(method, params, _retried=True)
             raise RuntimeError(
                 f"HTTP {e.code} {e.reason} on POST {self.base_url} "
                 f"(JSON-RPC method={method}); response body: {resp_body[:300]}"
@@ -1105,6 +1157,67 @@ class MCPTester:
                 f"(JSON-RPC method={method}); content-type={ct!r}; "
                 f"body[:300]={body[:300]!r}"
             )
+
+    def _send_notification(self, method, params=None):
+        """POST a JSON-RPC notification (a message without an ``id``).
+
+        The spec requires the server to answer an accepted notification with
+        HTTP 202 Accepted and no body, so the response is only drained.
+        """
+        payload = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        print(f"   → POST {self.base_url}  (notification: {method})")
+        req = urllib.request.Request(
+            self.base_url,
+            data=data,
+            headers=self._rpc_headers({
+                "Content-Type": "application/json",
+                "Accept": _MCP_ACCEPT,
+            }),
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                status = resp.status
+                try:
+                    _read_capped(resp)  # normally empty; never block on a stream
+                except Exception:
+                    pass
+                return status
+        except urllib.error.HTTPError as e:
+            resp_body = e.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"HTTP {e.code} {e.reason} on POST {self.base_url} "
+                f"(notification={method}); response body: {resp_body[:300]}"
+            )
+
+    def _initialize_session(self):
+        """Send ``initialize`` and record the session id / negotiated version."""
+        self.session_id = None            # a new session starts unbound
+        self.protocol_version = None      # ...and without an agreed version yet
+        resp = self._post_jsonrpc("initialize", {
+            "protocolVersion": MCP_LATEST_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "mcpTester", "version": "1.0.0"},
+        })
+        if "error" in resp:
+            raise RuntimeError(self._err_text(resp["error"]))
+        result = resp.get("result", {})
+        # The server's answer is authoritative for later MCP-Protocol-Version.
+        self.protocol_version = (
+            result.get("protocolVersion") or self.protocol_version
+        )
+        return resp
+
+    def step_initialized(self):
+        """Send the mandatory ``notifications/initialized`` readiness signal."""
+        try:
+            status = self._send_notification("notifications/initialized")
+            self._ok("notifications/initialized sent", f"HTTP {status}")
+        except Exception as e:
+            self._fail("notifications/initialized", str(e))
 
     # --- Steps ---
     def step_oauth(self):
@@ -1147,7 +1260,10 @@ class MCPTester:
             # 4xx that means "server is up but rejects this request" (auth
             # required, GET not supported, etc.) still proves the server is
             # reachable, so treat them as success and continue to next steps.
-            if e.code in (401, 403, 404, 405):
+            # 400 also lands here: a stateful Streamable HTTP server answers a
+            # GET without Mcp-Session-Id with 400 "Missing session ID" (the
+            # spec's session rules), which is normal, not a fault.
+            if e.code in (400, 401, 403, 404, 405):
                 self._ok(f"Server is reachable (HTTP {e.code})",
                          f"{self.base_url} — GET/auth rejected but server is up")
             else:
@@ -1181,21 +1297,15 @@ class MCPTester:
     def step_initialize(self):
         self._section("2. initialize")
         try:
-            resp = self._post_jsonrpc("initialize", {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "mcpTester", "version": "1.0.0"},
-            })
-            if "error" in resp:
-                self._fail("initialize", self._err_text(resp["error"]))
-                return
+            resp = self._initialize_session()
             result = resp.get("result", {})
             info = result.get("serverInfo", {})
             caps = list((result.get("capabilities") or {}).keys())
+            session = self.session_id or "(none — stateless server)"
             self._ok(
                 f"Initialized: {info.get('name', '?')} v{info.get('version', '?')}",
                 f"protocolVersion={result.get('protocolVersion', '?')} "
-                f"| capabilities={caps}",
+                f"| capabilities={caps} | session={session}",
             )
         except Exception as e:
             self._fail("initialize", str(e))
@@ -1233,6 +1343,14 @@ class MCPTester:
             preview = texts[0] if texts else "(no text content)"
             if len(preview) > 200:
                 preview = preview[:200] + " ..."
+            # MCP reports tool-level errors inside the result (isError), not as
+            # a JSON-RPC error. Distinguish "failed as designed" from a real one.
+            if resp.get("result", {}).get("isError"):
+                if tool_name in EXPECTED_FAILURE_TOOLS:
+                    self._ok(label, f"expected failure: {preview}")
+                else:
+                    self._fail(label, f"tool returned an error: {preview}")
+                return
             self._ok(label, f"result: {preview}")
         except Exception as e:
             self._fail(label, str(e))
@@ -1279,20 +1397,32 @@ class MCPTester:
             self._print_summary()
             return False
 
-        # 2. initialize
+        # 2. initialize (+ the mandatory initialized notification)
         self.step_initialize()
+        self.step_initialized()
         # 3. tools/list
         tools = self.step_tools_list()
         tool_names = [t.get("name") for t in (tools or [])]
 
         # 4. tools/call (actually invoke the implemented tools)
         self._section("4. tools/call (invoke implemented tools)")
+        called = False
         if "get_test_string" in tool_names:
             self.step_call_tool("get_test_string", {"prefix": "Hello"}, "prefix=Hello")
+            called = True
         if "echo" in tool_names:
             self.step_call_tool("echo", {"message": "ping"}, "message=ping")
+            called = True
         if "check_maintenance" in tool_names:
             self.step_call_tool("check_maintenance", {}, "read secret_notes.txt")
+            called = True
+        if not called:
+            # Nothing is hardcoded for this server: no tool is guessed because
+            # arbitrary tools may have side effects. Report the available names
+            # so the caller can invoke one explicitly in single-tool mode.
+            print(f"   ℹ️  no known tool on this server; available: "
+                  f"{', '.join(tool_names) if tool_names else '(none)'}")
+            print(f"      invoke one explicitly: {sys.argv[0]} <URL> <TOOL_NAME>")
 
         # 5. Other features
         self._section("5. Other features")
@@ -1323,8 +1453,9 @@ class MCPTester:
             self._print_summary()
             return False
 
-        # 2. initialize
+        # 2. initialize (+ the mandatory initialized notification)
         self.step_initialize()
+        self.step_initialized()
 
         # 3. tools/list — verify the requested tool exists on the server
         self._section("3. tools/list (verify tool exists)")
