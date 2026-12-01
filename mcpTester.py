@@ -1184,7 +1184,7 @@ class OAuthClient:
             pass  # The URL is printed, so it can be opened manually
 
         if self.manual_callback:
-            code = ask_for_authorization_code(state, redirect_uri)
+            code = ask_for_authorization_code(state, self.redirect_uri)
         else:
             code = wait_for_callback(self.redirect_uri, state)
         resource_val = self.resource_url if self.send_resource else ""
