@@ -871,9 +871,18 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        self.server.auth_params = parse_qs(parsed.query)
-        code = self.server.auth_params.get("code", [""])[0]
-        err = self.server.auth_params.get("error", [""])[0]
+        params = parse_qs(parsed.query)
+        # Browsers request /favicon.ico (and may retry the URL) right after the
+        # page loads. Recording EVERY GET would overwrite the real callback with
+        # an empty query set, which then looks like a CSRF "state mismatch".
+        # Only requests that actually carry an authorization response count.
+        if "code" not in params and "error" not in params:
+            self.send_response(204)
+            self.end_headers()
+            return
+        self.server.auth_params = params
+        code = params.get("code", [""])[0]
+        err = params.get("error", [""])[0]
         if code:
             body = (b"<html><body><h2>Authentication successful.</h2>"
                     b"<p>You can close this tab and return to the terminal.</p>"
