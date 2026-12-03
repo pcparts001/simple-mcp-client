@@ -90,7 +90,46 @@ MCP_SERVER_URL=http://host:9000 python3 mcpTester.py
 # (initializes -> tools/list (existence check) -> tools/call for that tool only)
 python3 mcpTester.py http://localhost:9000 check_maintenance
 python3 mcpTester.py http://localhost:9000 get_test_string
+
+# Override the tool arguments on the command line (no code change needed)
+python3 mcpTester.py http://localhost:9000 echo --args '{"message":"hello"}'
+python3 mcpTester.py http://localhost:9000 echo --args='{"message":"hi","uppercase":true}'
+
+# Ignore the cached OAuth token and authenticate again
+python3 mcpTester.py http://localhost:9000 echo --force-login
 ```
+
+### `--args` — pass tool arguments from the CLI
+
+`--args '<json>'` (or `--args='<json>'`) overrides the built-in sample arguments for
+the requested tool. It is useful when you need to drive specific content through a
+tool without editing the script — for example when checking what a gateway in front
+of the server does with a particular argument or response.
+
+```bash
+# The value must be a JSON object, and a tool name is required
+python3 mcpTester.py http://localhost:9000 my_tool --args '{"key":"value"}'
+```
+
+Without `--args`, single-tool mode uses the built-in values in
+`SINGLE_TOOL_ARGUMENTS` (for `echo`, `travel_request_submit`,
+`comms_announcement_publish`, `hr_employee_detail`, ...) and `{}` for any other tool.
+
+### Token cache — authenticate once per token lifetime
+
+Some IdPs issue a fixed-lifetime access token and no refresh token. Re-authenticating
+through the browser for every run is impractical, so a valid token is cached and
+reused until shortly before it expires.
+
+| Item | Behaviour |
+|---|---|
+| Where | `oauth.token_cache` in the same config file as the client credentials |
+| Key | `(client_id, resource)` — a token minted for one server is never reused against another |
+| Expiry | Ignored `TOKEN_CACHE_MARGIN_SECONDS` (60s) before the real expiry, so a request cannot be sent with a token that dies mid-flight |
+| Force a fresh login | `--force-login` |
+| Committed to git | **No.** The cache lives in `mcp_tester_config.json`, which `.gitignore` excludes |
+
+The token lifetime comes from the AS response (`expires_in`, default 3600s).
 
 ## Verification steps
 
@@ -114,7 +153,7 @@ are skipped, and the response `id` is always matched to the request.
 > ```bash
 > python3 mcpTester.py http://localhost:9000 check_maintenance
 > ```
-> Runs `initialize` → `tools/list` (verifies the tool exists) → `tools/call` for the specified tool only. `ping` / `prompts/list` / `resources/list` are skipped. Arguments default to the built-in values for known tools (`get_test_string`, `echo`, `check_maintenance`) and to `{}` for any other tool.
+> Runs `initialize` → `tools/list` (verifies the tool exists) → `tools/call` for the specified tool only. `ping` / `prompts/list` / `resources/list` are skipped. Arguments default to the built-in values for known tools and to `{}` for any other tool; `--args '<json>'` overrides them.
 
 ## Protocol compliance
 

@@ -42,6 +42,7 @@ import secrets
 import socket
 import threading
 import webbrowser
+from datetime import date, timedelta
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -1015,7 +1016,80 @@ def exchange_token(token_endpoint, redirect_uri, client_id, code, code_verifier,
         raise RuntimeError(f"Token endpoint returned HTTP {e.code}: {detail[:300]}")
     if "access_token" not in payload:
         raise RuntimeError(f"No access_token in response: {payload}")
-    return payload["access_token"]
+    return payload["access_token"], payload
+
+
+# --- token cache -------------------------------------------------------
+# The IdP issues tokens with a fixed TTL (Duo: 60 minutes) and does NOT issue
+# refresh tokens for MCP clients (it drops offline_access), so every run used
+# to require a fresh browser round trip. Caching the token on disk keeps a
+# measurement session going without re-authenticating.
+#
+# The cache lives in the same gitignored file that holds the client secret, so
+# nothing token-shaped ever reaches git. A safety margin is subtracted from the
+# expiry so a request cannot be sent with a token that dies mid-flight.
+TOKEN_CACHE_MARGIN_SECONDS = 60
+
+
+def _load_cached_token(config_path, client_id, resource):
+    """Return a still-valid cached access token, or None.
+
+    The cache is keyed by (client_id, resource) so a token minted for one
+    gateway/tenant is never reused against another. Entries written by an
+    earlier configuration are simply ignored (and later overwritten).
+    """
+    if not config_path or not os.path.exists(config_path):
+        return None
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return None
+    cache = (cfg.get("oauth") or {}).get("token_cache") or {}
+    token = cache.get("access_token")
+    expires_at = cache.get("expires_at")
+    if not token or not isinstance(expires_at, (int, float)):
+        return None
+    if cache.get("client_id") != client_id or cache.get("resource") != resource:
+        return None
+    if expires_at - TOKEN_CACHE_MARGIN_SECONDS <= time.time():
+        return None
+    return token, int(expires_at - time.time())
+
+
+def _save_cached_token(config_path, client_id, resource, token, expires_at):
+    """Persist an access token (best effort; failure is never fatal)."""
+    if not config_path:
+        return
+    try:
+        cfg = {}
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        oauth = cfg.setdefault("oauth", {})
+        if token:
+            oauth["token_cache"] = {
+                "access_token": token,
+                "expires_at": expires_at,
+                "client_id": client_id,
+                "resource": resource,
+                "cached_at": int(time.time()),
+            }
+        else:
+            oauth.pop("token_cache", None)
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=4)
+            f.write("\n")
+    except Exception as e:
+        print(yellow(f"   [cache] could not persist the token: {e}"))
+
+
+def _token_ttl(payload):
+    """Seconds until the token expires, from expires_in (default 1h)."""
+    try:
+        return int(payload.get("expires_in") or 3600)
+    except (TypeError, ValueError):
+        return 3600
 
 
 class OAuthClient:
@@ -1050,6 +1124,9 @@ class OAuthClient:
         self.resource_url = resource_url or ""
         self.timeout = timeout
         self.access_token = None
+        # Fresh token even if this is the same process started seconds ago.
+        self.force_reauth = False
+        self.token_from_cache = False
 
     def authenticate(self):
         """Obtain and return a token via the Authorization Code Flow + PKCE,
@@ -1166,6 +1243,19 @@ class OAuthClient:
                         if self.client_secret else "public (no secret, PKCE only)")
                 print(green(f"   [dcr] client registered  [{kind}]"))
 
+        # Cache lookup first: a valid token means no browser round trip.
+        # The IdP fixes the TTL (Duo: 60 min) and issues no refresh token, so
+        # this is what makes repeated measurements practical.
+        if not self.force_reauth:
+            cached = _load_cached_token(self.config_path, self.client_id, self.resource_url)
+            if cached:
+                self.access_token, remaining = cached
+                self.token_from_cache = True
+                print(green(f"   [cache] reusing cached token "
+                            f"({remaining}s left; no browser round trip)"))
+                return self.access_token
+            print(f"   [cache] no valid cached token; starting a new login")
+
         code_verifier, code_challenge = generate_pkce()
         state = secrets.token_urlsafe(32)
 
@@ -1197,10 +1287,15 @@ class OAuthClient:
         else:
             code = wait_for_callback(self.redirect_uri, state)
         resource_val = self.resource_url if self.send_resource else ""
-        self.access_token = exchange_token(
+        self.access_token, payload = exchange_token(
             token_ep, self.redirect_uri, self.client_id, code, code_verifier,
             self.client_secret, resource=resource_val
         )
+        # Persist for subsequent runs within the token's lifetime.
+        ttl = _token_ttl(payload)
+        _save_cached_token(self.config_path, self.client_id, self.resource_url,
+                           self.access_token, int(time.time()) + ttl)
+        print(green(f"   [cache] token stored ({ttl}s; reused for the next {ttl // 60} min)"))
         return self.access_token
 
     def _select_scope(self, challenge_scope, scopes_supported):
@@ -1280,10 +1375,27 @@ def load_tester_config(config_path="mcp_tester_config.json"):
 
 # Hardcoded arguments used when invoking a known tool in single-tool mode.
 # Unknown tools are called with empty arguments.
+def _days_from_today(days: int) -> str:
+    """ISO date N days from today, so sample arguments never look like the past."""
+    return (date.today() + timedelta(days=days)).isoformat()
+
+
 SINGLE_TOOL_ARGUMENTS = {
     "get_test_string": {"prefix": "Hello"},
     "echo": {"message": "ping"},
     "check_maintenance": {},
+    # Sample arguments so the tester can reach the *response* of the Tier-3 and
+    # PII tools (the point of the test is what the gateway does with the reply).
+    # Dates are relative so the server never rejects them as being in the past.
+    "travel_request_submit": {
+        "employee_id": "E-0005",
+        "destination": "Denver, CO",
+        "departure_date": _days_from_today(20),
+        "return_date": _days_from_today(22),
+        "purpose": "Client workshop",
+    },
+    "comms_announcement_publish": {"topic": "Q4 town hall", "audience": "all"},
+    "hr_employee_detail": {"employee_id": "E-0003"},
 }
 
 # Tools that are designed to fail. The MCP spec reports tool failures inside a
@@ -1920,9 +2032,13 @@ class MCPTester:
 
         return self._finish()
 
-    def run_single_tool(self, tool_name):
+    def run_single_tool(self, tool_name, tool_args=None):
         """Invoke a single specified tool only:
-        oauth -> health check -> initialize -> tools/list (existence check) -> tools/call."""
+        oauth -> health check -> initialize -> tools/list (existence check) -> tools/call.
+
+        ``tool_args`` (from --args) wins over the built-in SINGLE_TOOL_ARGUMENTS
+        sample, so the caller can drive arbitrary content through a tool without
+        editing or redeploying the server."""
         oauth_on = bool(self.oauth_client and self.oauth_client.enabled)
         mode = "OAuth 2.1+PKCE" if oauth_on else "no auth"
         print(bold(f"MCP Server Tester → {self.base_url}")
@@ -1969,7 +2085,10 @@ class MCPTester:
 
         # 4. tools/call — invoke only the requested tool
         self._section("4. tools/call (invoke single tool)")
-        self.step_call_tool(tool_name, SINGLE_TOOL_ARGUMENTS.get(tool_name, {}))
+        call_args = tool_args if tool_args is not None else SINGLE_TOOL_ARGUMENTS.get(tool_name, {})
+        if tool_args is not None:
+            print(cyan(f"   [args] using --args ({len(json.dumps(call_args))} bytes) instead of the built-in sample"))
+        self.step_call_tool(tool_name, call_args)
 
         return self._finish()
 
@@ -1987,13 +2106,38 @@ class MCPTester:
 
 
 def resolve_args(argv):
-    """Resolve (url, tool_name, manual_callback) from argv.
+    """Resolve (url, tool_name, manual_callback, force_login, tool_args) from argv.
     url is argv[1] (or MCP_SERVER_URL env / default);
     tool_name is argv[2] when present -> single-tool mode.
     --manual-code anywhere -> prompt for the authorization code instead of
-    waiting on a loopback listener (IdPs with https-only redirect URIs)."""
-    args = [a for a in argv[1:] if a != "--manual-code"]
-    manual_callback = "--manual-code" in argv[1:]
+    waiting on a loopback listener (IdPs with https-only redirect URIs).
+    --args '<json>' or --args '<json>' -- overrides the hardcoded SINGLE_TOOL_ARGUMENTS
+    for the requested tool. This is what makes probing a response-inspecting
+    gateway practical: the content under test is passed on the command line, so
+    the MCP server itself never has to be redeployed between attempts."""
+    raw = list(argv[1:])
+    # Pull out --args VALUE (supports both "--args {json}" and "--args={json}").
+    tool_args = None
+    rest = []
+    i = 0
+    while i < len(raw):
+        a = raw[i]
+        if a == "--args":
+            if i + 1 >= len(raw):
+                raise SystemExit("--args needs a JSON object, e.g. --args '{\"message\":\"hi\"}'")
+            tool_args = raw[i + 1]
+            i += 2
+            continue
+        if a.startswith("--args="):
+            tool_args = a[len("--args="):]
+            i += 1
+            continue
+        rest.append(a)
+        i += 1
+
+    args = [a for a in rest if a not in ("--manual-code", "--force-login")]
+    manual_callback = "--manual-code" in rest
+    force_login = "--force-login" in rest
     if args:
         url = args[0]
     else:
@@ -2001,11 +2145,22 @@ def resolve_args(argv):
     if not url.startswith("http://") and not url.startswith("https://"):
         url = "http://" + url
     tool_name = args[1] if len(args) > 1 else None
-    return url, tool_name, manual_callback
+
+    parsed_args = None
+    if tool_args is not None:
+        try:
+            parsed_args = json.loads(tool_args)
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"--args is not valid JSON: {e}")
+        if not isinstance(parsed_args, dict):
+            raise SystemExit("--args must be a JSON object, e.g. '{\"message\":\"hi\"}'")
+        if not tool_name:
+            raise SystemExit("--args requires a tool name: mcpTester.py <URL> <TOOL> --args '{...}'")
+    return url, tool_name, manual_callback, force_login, parsed_args
 
 
 def main():
-    base_url, tool_name, manual_callback = resolve_args(sys.argv)
+    base_url, tool_name, manual_callback, force_login, tool_args = resolve_args(sys.argv)
     try:
         # RFC 8707 canonical server URI (also used as the POST target's twin).
         resource_url = _canonical_resource_uri(base_url)
@@ -2020,8 +2175,10 @@ def main():
     )
     if manual_callback:
         oauth_client.manual_callback = True
+    if force_login:
+        oauth_client.force_reauth = True
     tester = MCPTester(base_url, oauth_client=oauth_client, timeout=15)
-    ok = tester.run_single_tool(tool_name) if tool_name else tester.run()
+    ok = tester.run_single_tool(tool_name, tool_args) if tool_name else tester.run()
     sys.exit(0 if ok else 1)
 
 
